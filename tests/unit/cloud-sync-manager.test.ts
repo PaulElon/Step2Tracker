@@ -2,10 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  CloudHttpError,
+  CloudSessionExpiredError,
   buildCloudPreferencesPayload,
+  createAuthedRunner,
+  isCloudAuthRejection,
   mergeCloudPreferencesIntoDesktop,
   pullFromCloud,
   pushAllEntities,
+  refreshCloudToken,
 } from "../../src/lib/cloud-sync-manager.ts";
 import type { CloudDeleteTombstone } from "../../src/lib/native-persistence.ts";
 import type {
@@ -2893,4 +2898,232 @@ test("pushAllEntities throws when a later session_log batch fails, leaving lastS
 
   // Exactly 2 calls: batch 0 (preferences) succeeded, batch 1 (session logs) failed.
   assert.equal(callCount, 2);
+});
+
+// --- Paged pulls ---------------------------------------------------------
+
+function createPagedPullHarness(pages: Array<{ entries: unknown[]; cursor: number; hasMore?: boolean }>) {
+  const state = createEmptyState();
+  let storedCursor: number | null = null;
+  const savedCursors: number[] = [];
+  const requestedSince: string[] = [];
+  const appliedTasks: string[] = [];
+  let pageIndex = 0;
+  const fetchImpl = (async (url: string | URL | Request) => {
+    requestedSince.push(new URL(String(url)).searchParams.get("since") ?? "");
+    const page = pages[Math.min(pageIndex, pages.length - 1)];
+    pageIndex += 1;
+    return new Response(JSON.stringify(page), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+  const dependencies = {
+    fetchImpl,
+    getCursor: async () => storedCursor,
+    setCursor: async (value: number) => {
+      storedCursor = value;
+      savedCursors.push(value);
+    },
+    loadSnapshot: async () => ({
+      state,
+      persistence: {
+        storagePath: "",
+        backupDirectory: "",
+        schemaVersion: 1,
+        appVersion: "test",
+        lastSavedAt: null,
+        recoveryMessage: null,
+        legacyMigrationCompletedAt: null,
+      },
+      backups: [],
+      trash: [],
+    }),
+    loadTfState: async () => createEmptyTfState(),
+    getDeleteTombstones: async () => [],
+    applyStudyBlock: async (block: { task: string }) => {
+      appliedTasks.push(block.task);
+    },
+    applyPracticeTest: async () => {},
+    applyWeakTopic: async () => {},
+    applyErrorLog: async () => {},
+    applyDelete: async () => {},
+    applySessionLog: async () => {},
+    applySessionLogDelete: async () => {},
+    applyPreferences: async () => {},
+  };
+  return { dependencies, savedCursors, requestedSince, appliedTasks };
+}
+
+function cloudStudyBlock(id: string, task: string) {
+  return {
+    entityType: "study_block",
+    entityId: id,
+    operation: "upsert",
+    clientUpdatedAt: "2026-06-01T10:00:00.000Z",
+    payload: {
+      id,
+      date: "2026-06-01",
+      day: "Monday",
+      durationHours: 1,
+      durationMinutes: 0,
+      completed: false,
+      order: 0,
+      startTime: "08:00",
+      endTime: "09:00",
+      isOvernight: false,
+      category: "Review",
+      task,
+      status: "Not Started",
+      notes: "",
+      createdAt: "2026-06-01T10:00:00.000Z",
+      updatedAt: "2026-06-01T10:00:00.000Z",
+    },
+  };
+}
+
+test("pullFromCloud keeps pulling while the worker reports more pages", async () => {
+  const harness = createPagedPullHarness([
+    { entries: [cloudStudyBlock("a", "Page one A"), cloudStudyBlock("b", "Page one B")], cursor: 12, hasMore: true },
+    { entries: [cloudStudyBlock("c", "Page two")], cursor: 15, hasMore: false },
+  ]);
+
+  const result = await pullFromCloud("token-123", "device-123", harness.dependencies);
+
+  assert.deepEqual(harness.requestedSince, ["0", "12"]);
+  assert.deepEqual(harness.savedCursors, [12, 15]);
+  assert.deepEqual(harness.appliedTasks, ["Page one A", "Page one B", "Page two"]);
+  assert.deepEqual(result, { received: 3, applied: 3, upserted: 3, deleted: 0, skipped: 0, cursor: 15 });
+});
+
+test("pullFromCloud treats a full page as more when the worker does not send hasMore", async () => {
+  const fullPage = Array.from({ length: 500 }, (_, index) => ({
+    entityType: "unsupported_entity",
+    entityId: `x-${index}`,
+    operation: "upsert",
+    clientUpdatedAt: "2026-06-01T10:00:00.000Z",
+    payload: {},
+  }));
+  const harness = createPagedPullHarness([
+    { entries: fullPage, cursor: 500 },
+    { entries: [cloudStudyBlock("d", "After the full page")], cursor: 501 },
+  ]);
+
+  const result = await pullFromCloud("token-123", "device-123", harness.dependencies);
+
+  assert.deepEqual(harness.requestedSince, ["0", "500"]);
+  assert.deepEqual(harness.appliedTasks, ["After the full page"]);
+  assert.equal(result.received, 501);
+  assert.equal(result.skipped, 500);
+  assert.equal(result.cursor, 501);
+});
+
+test("pullFromCloud stops when the cursor stops moving", async () => {
+  const harness = createPagedPullHarness([
+    { entries: [cloudStudyBlock("e", "Only page")], cursor: 7, hasMore: true },
+    { entries: [], cursor: 7, hasMore: true },
+  ]);
+
+  const result = await pullFromCloud("token-123", "device-123", harness.dependencies);
+
+  assert.deepEqual(harness.requestedSince, ["0", "7"]);
+  assert.equal(result.cursor, 7);
+  assert.equal(result.applied, 1);
+});
+
+// --- Expired tokens ------------------------------------------------------
+
+test("cloud requests report the HTTP status so expired tokens can be told apart", async () => {
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: "Invalid or expired refresh token" }), {
+      status: 401,
+      headers: { "Content-Type": "application/json" },
+    })) as typeof fetch;
+
+  await assert.rejects(refreshCloudToken("stale-refresh-token"), (error: unknown) => {
+    assert.ok(error instanceof CloudHttpError);
+    assert.equal(error.status, 401);
+    assert.equal(error.message, "Invalid or expired refresh token");
+    assert.equal(isCloudAuthRejection(error), true);
+    return true;
+  });
+
+  assert.equal(isCloudAuthRejection(new CloudHttpError("Sync push failed (500)", 500)), false);
+  assert.equal(isCloudAuthRejection(new TypeError("Load failed")), false);
+});
+
+test("createAuthedRunner refreshes a rejected token once and retries", async () => {
+  const usedTokens: string[] = [];
+  let refreshCalls = 0;
+  const run = createAuthedRunner("old-token", async () => {
+    refreshCalls += 1;
+    return "new-token";
+  });
+
+  const result = await run(async (token) => {
+    usedTokens.push(token);
+    if (token === "old-token") {
+      throw new CloudHttpError("Unauthorized", 401);
+    }
+    return "ok";
+  });
+  // The next request keeps using the new token.
+  await run(async (token) => {
+    usedTokens.push(token);
+  });
+
+  assert.equal(result, "ok");
+  assert.equal(refreshCalls, 1);
+  assert.deepEqual(usedTokens, ["old-token", "new-token", "new-token"]);
+});
+
+test("createAuthedRunner gets a token first when it starts without one", async () => {
+  const run = createAuthedRunner(null, async () => "fresh-token");
+  const used = await run(async (token) => token);
+  assert.equal(used, "fresh-token");
+});
+
+test("createAuthedRunner reports an expired session when the refresh token is rejected", async () => {
+  const run = createAuthedRunner("old-token", async () => null);
+  await assert.rejects(
+    run(async () => {
+      throw new CloudHttpError("Unauthorized", 401);
+    }),
+    CloudSessionExpiredError,
+  );
+});
+
+test("createAuthedRunner passes other errors through without refreshing", async () => {
+  let refreshCalls = 0;
+  const run = createAuthedRunner("token", async () => {
+    refreshCalls += 1;
+    return "other-token";
+  });
+
+  await assert.rejects(
+    run(async () => {
+      throw new CloudHttpError("Sync push failed (500)", 500);
+    }),
+    /Sync push failed \(500\)/,
+  );
+  await assert.rejects(
+    run(async () => {
+      throw new TypeError("Load failed");
+    }),
+    /Load failed/,
+  );
+  assert.equal(refreshCalls, 0);
+});
+
+test("createAuthedRunner does not loop when the new token is rejected too", async () => {
+  let attempts = 0;
+  const run = createAuthedRunner("token", async () => "still-rejected");
+  await assert.rejects(
+    run(async () => {
+      attempts += 1;
+      throw new CloudHttpError("Unauthorized", 401);
+    }),
+    (error: unknown) => error instanceof CloudHttpError && error.status === 401,
+  );
+  assert.equal(attempts, 2);
 });
