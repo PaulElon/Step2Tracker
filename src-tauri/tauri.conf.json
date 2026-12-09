@@ -35,7 +35,9 @@
     "createUpdaterArtifacts": true,
     "macOS": {
       "bundleName": "TimeFolio",
-      "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "signingIdentity": "-",
+      "hardenedRuntime": false
     },
     "icon": [
       "icons/32x32.png",
