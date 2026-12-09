@@ -6,16 +6,16 @@ Local Auto-Tracking is available in release builds. When enabled, it stores sess
 
 ## Current macOS Status
 
-TimeFolio is currently unsigned and not notarized.
+TimeFolio is ad-hoc signed (`bundle.macOS.signingIdentity` is `"-"`) but not signed with an Apple Developer ID and not notarized.
 
-That means macOS may warn before opening the app, especially on first launch or after downloading a fresh release artifact. The warning is expected and comes from Gatekeeper because the app has not gone through Apple notarization yet.
+That means macOS may warn before opening the app, especially on first launch or after downloading a fresh release artifact. The warning is expected and comes from Gatekeeper because the app has not gone through Apple notarization yet. Ad-hoc signing keeps Apple silicon Macs from reporting the download as "damaged"; it doesn't remove the first-launch approval.
 
 ## Safe Install And Open On macOS
 
 1. Download the release artifact from GitHub Releases.
-2. If macOS blocks the first open, right-click the app and choose Open.
+2. If macOS blocks the first open, open System Settings → Privacy & Security, scroll down, and click Open Anyway. (On macOS 14 and earlier, right-clicking the app and choosing Open also works.)
 3. Confirm the prompt once to allow the app to launch.
-4. If quarantine still blocks the app, you can remove the quarantine attribute manually:
+4. If macOS says the app "is damaged and can't be opened" (builds from before ad-hoc signing), remove the quarantine attribute manually:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/TimeFolio.app"
