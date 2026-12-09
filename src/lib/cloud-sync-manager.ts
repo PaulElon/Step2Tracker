@@ -46,6 +46,12 @@ const SUPPORTED_THEME_IDS: ReadonlySet<ThemeId> = new Set<ThemeId>([
 const AUTH_URL = "https://timefolio-auth-v2.paulfreedman3.workers.dev";
 const SYNC_URL = "https://timefolio-sync-v2.paulfreedman3.workers.dev";
 const SESSION_LOG_BATCH_SIZE = 200;
+// The sync worker returns at most this many rows per pull. Newer workers also
+// send `hasMore`; with older ones, a full page means there may be more.
+const PULL_PAGE_SIZE = 500;
+// Safety stop for one sync (100,000 rows). The next sync continues from the
+// saved cursor.
+const MAX_PULL_PAGES = 200;
 
 type CloudPullOperation = "upsert" | "delete";
 
@@ -60,6 +66,7 @@ interface CloudPullEntry {
 interface CloudPullResponse {
   entries: CloudPullEntry[];
   cursor: number;
+  hasMore?: boolean;
 }
 
 export interface CloudPullResult {
@@ -792,6 +799,61 @@ function formatPullUrl(deviceId: string, since: number) {
   return url.toString();
 }
 
+/** A cloud request that the server answered with an error status. */
+export class CloudHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "CloudHttpError";
+    this.status = status;
+  }
+}
+
+/** The saved sign-in is no longer accepted, so the user has to sign in again. */
+export class CloudSessionExpiredError extends Error {
+  constructor() {
+    super("Your cloud session expired. Sign in again to sync.");
+    this.name = "CloudSessionExpiredError";
+  }
+}
+
+/** True when the server rejected the token, as opposed to a network or server error. */
+export function isCloudAuthRejection(error: unknown): boolean {
+  return error instanceof CloudHttpError && error.status === 401;
+}
+
+/**
+ * Runs cloud requests with an access token. Access tokens last an hour, so when
+ * there is no token yet, or the server rejects the current one, it gets a new
+ * one from `refresh` and retries the request once. Throws
+ * CloudSessionExpiredError when `refresh` can't provide a token.
+ */
+export function createAuthedRunner(
+  initialToken: string | null,
+  refresh: () => Promise<string | null>,
+) {
+  let current = initialToken;
+  async function renew(): Promise<string> {
+    current = await refresh();
+    if (!current) {
+      throw new CloudSessionExpiredError();
+    }
+    return current;
+  }
+  return async function run<T>(request: (token: string) => Promise<T>): Promise<T> {
+    const token = current ?? (await renew());
+    try {
+      return await request(token);
+    } catch (error: unknown) {
+      if (!isCloudAuthRejection(error)) {
+        throw error;
+      }
+      return request(await renew());
+    }
+  };
+}
+
 export async function loginToCloud(
   email: string,
   password: string,
@@ -818,7 +880,10 @@ export async function refreshCloudToken(
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error((body as { error?: string }).error ?? `Refresh failed (${res.status})`);
+    throw new CloudHttpError(
+      (body as { error?: string }).error ?? `Refresh failed (${res.status})`,
+      res.status,
+    );
   }
   return res.json() as Promise<{ token: string; refreshToken: string }>;
 }
@@ -997,7 +1062,10 @@ export async function pushAllEntities(
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error((body as { error?: string }).error ?? `Sync push failed (${res.status})`);
+      throw new CloudHttpError(
+        (body as { error?: string }).error ?? `Sync push failed (${res.status})`,
+        res.status,
+      );
     }
     const data = (await res.json()) as { cursor: number };
     return { pushed: entities.length, cursor: data.cursor };
@@ -1022,7 +1090,10 @@ export async function pushAllEntities(
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error((body as { error?: string }).error ?? `Sync push failed (${res.status})`);
+      throw new CloudHttpError(
+        (body as { error?: string }).error ?? `Sync push failed (${res.status})`,
+        res.status,
+      );
     }
     const data = (await res.json()) as { cursor: number };
     totalPushed += otherEntities.length;
@@ -1038,7 +1109,10 @@ export async function pushAllEntities(
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error((body as { error?: string }).error ?? `Sync push failed (${res.status})`);
+      throw new CloudHttpError(
+        (body as { error?: string }).error ?? `Sync push failed (${res.status})`,
+        res.status,
+      );
     }
     const data = (await res.json()) as { cursor: number };
     totalPushed += chunk.length;
@@ -1048,11 +1122,46 @@ export async function pushAllEntities(
   return { pushed: totalPushed, cursor: lastCursor };
 }
 
+/**
+ * Pulls changes from other devices, page by page, until the worker has no more.
+ * Each page is applied and its cursor saved before the next one is fetched, so
+ * an interrupted pull resumes where it stopped.
+ */
 export async function pullFromCloud(
   token: string,
   deviceId: string,
   dependencies: CloudPullDependencies = {},
 ): Promise<CloudPullResult> {
+  const total: CloudPullResult = {
+    received: 0,
+    applied: 0,
+    upserted: 0,
+    deleted: 0,
+    skipped: 0,
+    cursor: 0,
+  };
+  for (let page = 0; page < MAX_PULL_PAGES; page += 1) {
+    const { hasMore, ...result } = await pullCloudPage(token, deviceId, dependencies);
+    const advanced = page === 0 || result.cursor !== total.cursor;
+    total.received += result.received;
+    total.applied += result.applied;
+    total.upserted += result.upserted;
+    total.deleted += result.deleted;
+    total.skipped += result.skipped;
+    total.cursor = result.cursor;
+    // Stop on the last page, or if the cursor stopped moving.
+    if (!hasMore || !advanced) {
+      break;
+    }
+  }
+  return total;
+}
+
+async function pullCloudPage(
+  token: string,
+  deviceId: string,
+  dependencies: CloudPullDependencies,
+): Promise<CloudPullResult & { hasMore: boolean }> {
   const needsDefaults =
     !dependencies.getCursor ||
     !dependencies.setCursor ||
@@ -1115,7 +1224,10 @@ export async function pullFromCloud(
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error((body as { error?: string }).error ?? `Sync pull failed (${res.status})`);
+    throw new CloudHttpError(
+      (body as { error?: string }).error ?? `Sync pull failed (${res.status})`,
+      res.status,
+    );
   }
 
   const data = await parseJsonBody<CloudPullResponse>(res, "Sync pull returned invalid JSON.");
@@ -1385,5 +1497,6 @@ export async function pullFromCloud(
     deleted,
     skipped,
     cursor: data.cursor,
+    hasMore: data.hasMore ?? data.entries.length >= PULL_PAGE_SIZE,
   };
 }

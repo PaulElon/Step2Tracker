@@ -14,6 +14,9 @@ import {
   setLastSyncedAt,
 } from "../../lib/native-persistence";
 import {
+  CloudSessionExpiredError,
+  createAuthedRunner,
+  isCloudAuthRejection,
   loginToCloud,
   pullFromCloud,
   refreshCloudToken,
@@ -191,10 +194,18 @@ function CloudSyncSection() {
               await setCloudLink(link.cloudUserId, link.email, refreshed.refreshToken);
               setToken(refreshed.token);
               setPhase("linked");
-            } catch {
-              await setCloudLink(link.cloudUserId, link.email, "");
-              setToken(null);
-              setPhase("expired");
+            } catch (err: unknown) {
+              if (isCloudAuthRejection(err)) {
+                await setCloudLink(link.cloudUserId, link.email, "");
+                setToken(null);
+                setPhase("expired");
+              } else {
+                // Offline or the server is unreachable. Keep the saved sign-in so
+                // "Sync now" can reconnect later without a password.
+                setToken(null);
+                setErrorMsg("Couldn't reach TimeFolio Cloud. Check your connection, then click Sync now.");
+                setPhase("linked");
+              }
             }
           } else {
             setToken(null);
@@ -231,15 +242,36 @@ function CloudSyncSection() {
     }
   }
 
-  async function handleSync() {
-    if (!token) {
-      setErrorMsg("Session expired. Disconnect and reconnect to sync.");
-      return;
+  // Gets a new access token with the saved refresh token. The saved token is
+  // cleared only when the server rejects it. Returns null when the user has to
+  // sign in again.
+  async function refreshSession(): Promise<string | null> {
+    const link = parseCloudLinkState((await getDeviceMetadata()).cloudLinkState);
+    if (!link?.cloudRefreshToken) {
+      return null;
     }
+    try {
+      const refreshed = await refreshCloudToken(link.cloudRefreshToken);
+      await setCloudLink(link.cloudUserId, link.email, refreshed.refreshToken);
+      setToken(refreshed.token);
+      return refreshed.token;
+    } catch (err: unknown) {
+      if (!isCloudAuthRejection(err)) {
+        throw err;
+      }
+      await setCloudLink(link.cloudUserId, link.email, "");
+      setToken(null);
+      return null;
+    }
+  }
+
+  async function handleSync() {
     setPhase("syncing");
     setErrorMsg(null);
     setStatusMsg(null);
+    let sessionExpired = false;
     try {
+      const authed = createAuthedRunner(token, refreshSession);
       const lastSyncedAt = await getLastSyncedAt();
       const syncStartedAt = new Date().toISOString();
       const [snapshot, coreDeleteTombstones, errorLogDeleteTombstones] = await Promise.all([
@@ -253,17 +285,13 @@ function CloudSyncSection() {
           left.entityType.localeCompare(right.entityType) ||
           left.entityId.localeCompare(right.entityId),
       );
-      const pushResult = await pushAllEntities(
-        token,
-        nativeDeviceId,
-        snapshot.state,
-        lastSyncedAt,
-        deleteTombstones,
+      const pushResult = await authed((authToken) =>
+        pushAllEntities(authToken, nativeDeviceId, snapshot.state, lastSyncedAt, deleteTombstones),
       );
       if (pushResult.cursor !== null) {
         await setCloudSyncCursor(pushResult.cursor);
       }
-      const pullResult = await pullFromCloud(token, nativeDeviceId);
+      const pullResult = await authed((authToken) => pullFromCloud(authToken, nativeDeviceId));
       if (pullResult.applied > 0) {
         const reloaded = await reload();
         if (!reloaded) {
@@ -281,9 +309,15 @@ function CloudSyncSection() {
         setStatusMsg(`Pulled ${pullResult.applied} changes.`);
       }
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (err instanceof CloudSessionExpiredError) {
+        sessionExpired = true;
+      } else if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        setErrorMsg("You're offline. Connect to the internet, then click Sync now.");
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setPhase("linked");
+      setPhase(sessionExpired ? "expired" : "linked");
     }
   }
 
@@ -395,7 +429,7 @@ function CloudSyncSection() {
           <div className="flex gap-2">
             <button
               type="button"
-              disabled={isBusy || !token || isSyncPreferenceSaving}
+              disabled={isBusy || isSyncPreferenceSaving}
               onClick={() => void handleSync()}
               className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
             >
@@ -411,7 +445,7 @@ function CloudSyncSection() {
             </button>
           </div>
           {!token && (
-            <p className="text-xs text-slate-500">Session expired — disconnect and reconnect to enable sync.</p>
+            <p className="text-xs text-slate-500">Not connected right now. Sync now will try to reconnect.</p>
           )}
         </div>
       )}
